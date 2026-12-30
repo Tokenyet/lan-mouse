@@ -1,0 +1,11 @@
+# 複製成 LanMouse-0.12.0\config.toml，再填上 Mac 的 IP。
+# Copy this to LanMouse-0.12.0\config.toml and fill in the IP address of the Mac.
+
+# mac-switch.ahk 沒在執行時，靠這組鍵從 Mac 切回 PC。要跟腳本的 FirstKey、SecondKey 一致。
+# Takes you back to the PC while mac-switch.ahk isn't running. Keep it in line with the script.
+release_bind = ["KeyLeftCtrl", "KeyD", "KeyC"]
+
+# 有好幾個 client 時，腳本切換的是第一個。
+# If there are several clients, the script switches to the first one.
+[[clients]]
+ips = ["192.0.2.10"]

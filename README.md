@@ -1,5 +1,12 @@
 # Lan Mouse
 
+> [!Note]
+> This is a modified version of [Lan Mouse](https://github.com/feschber/lan-mouse) 0.12.0, changed on 2026-12-30.
+> It controls a Mac from a Windows PC and switches between them with **Ctrl + D + C** instead of the screen edges.
+> Only the Windows side is changed, the Mac runs the official release.
+> What is different and how to use it: [windows-hotkey](windows-hotkey/README.md) (中文 / English).
+> For everything else, please use the official project. The rest of this page is its description.
+
 [![CI](https://github.com/feschber/lan-mouse/actions/workflows/rust.yml/badge.svg)](https://github.com/feschber/lan-mouse/actions/workflows/rust.yml) [![Cachix](https://github.com/feschber/lan-mouse/actions/workflows/cachix.yml/badge.svg)](https://github.com/feschber/lan-mouse/actions/workflows/cachix.yml) [![Release](https://github.com/feschber/lan-mouse/actions/workflows/release.yml/badge.svg)](https://github.com/feschber/lan-mouse/actions/workflows/release.yml)
 
 [![crates.io](https://img.shields.io/crates/v/lan-mouse.svg)](https://crates.io/crates/lan-mouse)  [![license](https://img.shields.io/crates/l/lan-mouse.svg)](https://github.com/feschber/lan-mouse/blob/main/Cargo.toml)
