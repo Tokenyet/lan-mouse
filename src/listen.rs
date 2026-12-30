@@ -119,7 +119,7 @@ impl LanMouseListener {
             ..Default::default()
         };
 
-        let listen_addr = SocketAddr::new("0.0.0.0".parse().expect("invalid ip"), port);
+        let listen_addr = SocketAddr::new("127.0.0.1".parse().expect("invalid ip"), port);
         let mut listener = listen(listen_addr, cfg.clone()).await?;
 
         let conns: Rc<AsyncMutex<Vec<(SocketAddr, ArcConn)>>> =
@@ -168,7 +168,7 @@ impl LanMouseListener {
                         },
                         port = request_port_change_rx.recv() => {
                             let port = port.expect("channel closed");
-                            let listen_addr = SocketAddr::new("0.0.0.0".parse().expect("invalid ip"), port);
+                            let listen_addr = SocketAddr::new("127.0.0.1".parse().expect("invalid ip"), port);
                             match listen(listen_addr, cfg.clone()).await {
                                 Ok(new_listener) => {
                                     let _ = listener.close().await;

@@ -66,6 +66,10 @@ enum CaptureRequest {
     Create(CaptureHandle, Position, CaptureType),
     /// destory a capture client
     Destroy(CaptureHandle),
+    /// make a capture client the active one
+    Enter(CaptureHandle),
+    /// how fast the pointer of a client is, in percent
+    PointerSpeed(u32),
     /// reenable input capture
     Reenable,
     /// set release bind
@@ -92,7 +96,6 @@ impl Capture {
             event_tx,
             request_rx,
             release_bind: Rc::new(RefCell::new(release_bind)),
-            state: Default::default(),
             window_identifier,
             notify_startup,
         };
@@ -137,6 +140,18 @@ impl Capture {
             .expect("channel closed");
     }
 
+    pub(crate) fn enter(&self, handle: CaptureHandle) {
+        self.request_tx
+            .send(CaptureRequest::Enter(handle))
+            .expect("channel closed");
+    }
+
+    pub(crate) fn set_pointer_speed(&self, percent: u32) {
+        self.request_tx
+            .send(CaptureRequest::PointerSpeed(percent))
+            .expect("channel closed");
+    }
+
     pub(crate) fn release(&self) {
         self.request_tx
             .send(CaptureRequest::Release)
@@ -178,7 +193,6 @@ struct CaptureTask {
     event_tx: Sender<ICaptureEvent>,
     release_bind: Rc<RefCell<Vec<scancode::Linux>>>,
     request_rx: Receiver<CaptureRequest>,
-    state: State,
     window_identifier: Arc<Mutex<Option<WindowIdentifier>>>,
     notify_startup: Option<CancellationToken>,
 }
@@ -231,6 +245,8 @@ impl CaptureTask {
                         CaptureRequest::Reenable => break,
                         CaptureRequest::Create(h, p, t) => self.add_capture(h, p, t),
                         CaptureRequest::Destroy(h) => self.remove_capture(h),
+                        CaptureRequest::Enter(h) => log::warn!("client {h} is not ready: no input capture"),
+                        CaptureRequest::PointerSpeed(_) => { /* comes again with `Enter` */ }
                         CaptureRequest::Release => { /* nothing to do */ }
                         CaptureRequest::SetReleaseBind(bind) => {
                             self.release_bind.borrow_mut().clone_from(&bind);
@@ -300,23 +316,18 @@ impl CaptureTask {
                         }
                     }
 
-                    match event {
-                        // connection acknowlegded => set state to Sending
-                        ProtoEvent::Ack(_) => {
-                            log::info!("client {handle} acknowledged the connection!");
-                            self.state = State::Sending;
-                        }
-                        // client disconnected
-                        ProtoEvent::Leave(_) => {
-                            log::info!("releasing capture: left remote client device region");
-                            self.release_capture(capture).await?;
-                        },
-                        _ => {}
+                    // Only `Enter` makes a device watch its screen edge and ask to be
+                    // released there, and it is never sent. Should a device do so
+                    // anyway, stay: only the hotkey switches.
+                    if let ProtoEvent::Leave(_) = event {
+                        log::info!("ignoring the screen edge of client {handle}");
                     }
                 },
                 e = self.request_rx.recv() => match e.expect("channel closed") {
                     CaptureRequest::Reenable => { /* already active */ },
                     CaptureRequest::Release => self.release_capture(capture).await?,
+                    CaptureRequest::Enter(h) => self.enter(capture, h).await,
+                    CaptureRequest::PointerSpeed(percent) => capture.set_pointer_speed(percent),
                     CaptureRequest::Create(h, p, t) => {
                         self.add_capture(h, p, t);
                         capture.create(h, p).await?;
@@ -343,6 +354,24 @@ impl CaptureTask {
             }
         }
         Ok(())
+    }
+
+    /// make a client the active one, wherever the cursor is
+    async fn enter(&mut self, capture: &mut InputCapture, handle: CaptureHandle) {
+        let known = self.captures.iter().any(|&(h, ..)| h == handle);
+        if !known || self.active_client.is_some() {
+            return;
+        }
+        // if there is no connection yet, this starts connecting
+        if let Err(e) = self.conn.send(ProtoEvent::Ping, handle).await {
+            log::info!("client {handle} is not ready: {e}");
+            return;
+        }
+        self.active_client.replace(handle);
+        self.event_tx
+            .send(ICaptureEvent::ClientEntered(handle))
+            .expect("channel closed");
+        capture.enter(self.get_pos(handle));
     }
 
     async fn handle_capture_event(
@@ -376,25 +405,15 @@ impl CaptureTask {
             return Ok(());
         }
 
-        // activated a new client
-        if event == CaptureEvent::Begin && Some(handle) != self.active_client {
-            self.state = State::WaitingForAck;
-            self.active_client.replace(handle);
-            self.event_tx
-                .send(ICaptureEvent::ClientEntered(handle))
-                .expect("channel closed");
-        }
-
-        let opposite_pos = to_proto_pos(self.get_pos(handle).opposite());
-
-        let event = match event {
-            CaptureEvent::Begin => ProtoEvent::Enter(opposite_pos),
-            CaptureEvent::Input(e) => match self.state {
-                // connection not acknowledged, repeat `Enter` event
-                State::WaitingForAck => ProtoEvent::Enter(opposite_pos),
-                State::Sending => ProtoEvent::Input(e),
-            },
+        // `enter` has already made the client the active one
+        let CaptureEvent::Input(event) = event else {
+            return Ok(());
         };
+        // input that was still on its way when the client was left stays here
+        if self.active_client != Some(handle) {
+            return Ok(());
+        }
+        let event = ProtoEvent::Input(event);
 
         if let Err(e) = self.conn.send(event, handle).await {
             const DUR: Duration = Duration::from_millis(500);
@@ -480,28 +499,12 @@ thread_local! {
     static PREV_LOG: Cell<Option<Instant>> = const { Cell::new(None) };
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum State {
-    #[default]
-    WaitingForAck,
-    Sending,
-}
-
 fn to_capture_pos(pos: lan_mouse_ipc::Position) -> input_capture::Position {
     match pos {
         lan_mouse_ipc::Position::Left => input_capture::Position::Left,
         lan_mouse_ipc::Position::Right => input_capture::Position::Right,
         lan_mouse_ipc::Position::Top => input_capture::Position::Top,
         lan_mouse_ipc::Position::Bottom => input_capture::Position::Bottom,
-    }
-}
-
-fn to_proto_pos(pos: input_capture::Position) -> lan_mouse_proto::Position {
-    match pos {
-        input_capture::Position::Left => lan_mouse_proto::Position::Left,
-        input_capture::Position::Right => lan_mouse_proto::Position::Right,
-        input_capture::Position::Top => lan_mouse_proto::Position::Top,
-        input_capture::Position::Bottom => lan_mouse_proto::Position::Bottom,
     }
 }
 

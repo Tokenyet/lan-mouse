@@ -175,6 +175,17 @@ impl InputCapture {
         Ok(())
     }
 
+    /// start capturing for the client at `pos` right away, wherever the cursor is
+    pub fn enter(&mut self, pos: Position) {
+        self.pressed_keys.clear();
+        self.capture.enter(pos);
+    }
+
+    /// how fast the pointer of a client is, in percent of the pointer of this computer
+    pub fn set_pointer_speed(&mut self, percent: u32) {
+        self.capture.set_pointer_speed(percent);
+    }
+
     /// release mouse
     pub async fn release(&mut self) -> Result<(), CaptureError> {
         self.pressed_keys.clear();
@@ -296,6 +307,12 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
 
     /// destroy the client with the given id, if it exists
     async fn destroy(&mut self, pos: Position) -> Result<(), CaptureError>;
+
+    /// start capturing right away (only implemented for windows)
+    fn enter(&mut self, _pos: Position) {}
+
+    /// how fast the pointer of a client is (only implemented for windows)
+    fn set_pointer_speed(&mut self, _percent: u32) {}
 
     /// release mouse
     async fn release(&mut self) -> Result<(), CaptureError>;

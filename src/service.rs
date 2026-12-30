@@ -257,6 +257,9 @@ impl Service {
                 self.set_client_active(handle, active);
                 self.save_config();
             }
+            FrontendRequest::Enter(handle) => self.enter_client(handle),
+            FrontendRequest::Leave => self.capture.release(),
+            FrontendRequest::PointerSpeed(percent) => self.capture.set_pointer_speed(percent),
             FrontendRequest::AuthorizeKey(desc, fp) => {
                 self.add_authorized_key(desc, fp);
                 self.save_config();
@@ -604,6 +607,16 @@ impl Service {
         } else {
             self.deactivate_client(handle);
         }
+    }
+
+    fn enter_client(&mut self, handle: ClientHandle) {
+        match self.client_manager.get_state(handle) {
+            Some((_, s)) if !s.active => self.activate_client(handle),
+            // not connected => its address may have changed
+            Some((_, s)) if s.active_addr.is_none() && !s.resolving => self.resolve(handle),
+            _ => {}
+        }
+        self.capture.enter(handle);
     }
 
     fn deactivate_client(&mut self, handle: ClientHandle) {

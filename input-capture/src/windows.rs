@@ -29,6 +29,14 @@ impl Capture for WindowsInputCapture {
         Ok(())
     }
 
+    fn enter(&mut self, pos: Position) {
+        self.event_thread.enter(pos);
+    }
+
+    fn set_pointer_speed(&mut self, percent: u32) {
+        self.event_thread.set_pointer_speed(percent);
+    }
+
     async fn release(&mut self) -> Result<(), CaptureError> {
         self.event_thread.release_capture();
         Ok(())

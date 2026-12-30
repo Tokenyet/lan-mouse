@@ -234,6 +234,12 @@ pub enum FrontendEvent {
 pub enum FrontendRequest {
     /// activate/deactivate client
     Activate(ClientHandle, bool),
+    /// hand mouse and keyboard to a client, wherever the cursor is
+    Enter(ClientHandle),
+    /// take mouse and keyboard back
+    Leave,
+    /// how fast the pointer of a client is, in percent of the pointer of this computer
+    PointerSpeed(u32),
     /// add a new client
     Create,
     /// change the listen port (recreate udp listener)

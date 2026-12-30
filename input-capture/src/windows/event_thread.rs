@@ -12,10 +12,14 @@ use tokio::sync::mpsc::error::TrySendError;
 use windows::Win32::Foundation::{FALSE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     DEVMODEW, DISPLAY_DEVICE_ATTACHED_TO_DESKTOP, DISPLAY_DEVICEW, ENUM_CURRENT_SETTINGS,
-    EnumDisplayDevicesW, EnumDisplaySettingsW,
+    EnumDisplayDevicesW, EnumDisplaySettingsW, MONITOR_DEFAULTTONEAREST, MonitorFromPoint,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, GetDpiForMonitor, MDT_EFFECTIVE_DPI,
+    SetThreadDpiAwarenessContext,
+};
 use windows::Win32::UI::Input::{
     GetRawInputData, HRAWINPUT, MOUSE_MOVE_ABSOLUTE, RAWINPUT, RAWINPUTDEVICE, RAWINPUTHEADER,
     RID_INPUT, RIDEV_INPUTSINK, RIM_TYPEMOUSE, RegisterRawInputDevices,
@@ -30,7 +34,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     RI_MOUSE_BUTTON_5_DOWN, RI_MOUSE_BUTTON_5_UP, RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN,
     RI_MOUSE_LEFT_BUTTON_UP, RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_MIDDLE_BUTTON_UP,
     RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_UP, RI_MOUSE_WHEEL, RegisterClassW,
-    SM_SWAPBUTTON, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
+    SM_SWAPBUTTON, SetPhysicalCursorPos, SetWindowsHookExW, TranslateMessage, WH_KEYBOARD_LL, WH_MOUSE_LL, WINDOW_STYLE,
     WM_DISPLAYCHANGE, WM_INPUT, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
     WM_MBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_RBUTTONDOWN, WM_RBUTTONUP,
     WM_SYSKEYDOWN, WM_SYSKEYUP, WM_USER, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSW, WNDPROC,
@@ -68,6 +72,14 @@ impl EventThread {
         self.client_update(ClientUpdate::Create(pos));
     }
 
+    pub(crate) fn enter(&self, pos: Position) {
+        self.client_update(ClientUpdate::Enter(pos));
+    }
+
+    pub(crate) fn set_pointer_speed(&self, percent: u32) {
+        self.client_update(ClientUpdate::PointerSpeed(percent));
+    }
+
     pub(crate) fn destroy(&self, pos: Position) {
         self.client_update(ClientUpdate::Destroy(pos));
     }
@@ -101,10 +113,20 @@ enum RequestType {
     ClientUpdate = 0,
     Release = 1,
     Exit = 2,
+    MoveCursorAgain = 3,
+}
+
+#[derive(Clone, Copy)]
+struct CursorMove {
+    from: (i32, i32),
+    to: (i32, i32),
+    time: Instant,
 }
 
 enum ClientUpdate {
     Create(Position),
+    Enter(Position),
+    PointerSpeed(u32),
     Destroy(Position),
 }
 
@@ -126,6 +148,16 @@ thread_local! {
     static ACTIVE_CLIENT: Cell<Option<Position>> = const { Cell::new(None) };
     /// input event channel
     static EVENT_TX: RefCell<Option<Sender<(Position, CaptureEvent)>>> = const { RefCell::new(None) };
+    /// where the cursor was before a client was entered
+    static HOME: Cell<Option<(i32, i32)>> = const { Cell::new(None) };
+    /// the last time the cursor was moved by [`move_cursor`]
+    static CURSOR_MOVE: Cell<Option<CursorMove>> = const { Cell::new(None) };
+    /// how fast the pointer of a client is, in percent of the pointer of this computer
+    static POINTER_SPEED: Cell<u32> = const { Cell::new(100) };
+    /// display scale of this computer, 1.5 stands for 150 %
+    static DISPLAY_SCALE: Cell<f64> = const { Cell::new(1.0) };
+    /// movement too small to be sent yet, see [`at_client_speed`]
+    static REST: Cell<(f64, f64)> = const { Cell::new((0.0, 0.0)) };
     /// position of barrier entry
     static ENTRY_POINT: Cell<(i32, i32)> = const { Cell::new((0, 0)) };
     /// time of the hook event that entered the barrier
@@ -153,7 +185,19 @@ thread_local! {
 /// coordinates on a scaled display (for example pt / 1.25 at 125%), while
 /// `MSLLHOOKSTRUCT.pt` is always physical. `GetPhysicalCursorPos` returns
 /// physical pixels regardless of the caller's DPI awareness.
+///
+/// On Windows 11 26H2 it does not: hooks run with the DPI awareness of the program,
+/// whatever their thread has asked for, and both functions return logical coordinates
+/// there. So physical pixels are asked for again on every call.
 fn live_cursor_pos() -> (i32, i32) {
+    let physical = DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2;
+    let awareness = unsafe { SetThreadDpiAwarenessContext(physical) };
+    let pos = cursor_pos();
+    unsafe { SetThreadDpiAwarenessContext(awareness) };
+    pos
+}
+
+fn cursor_pos() -> (i32, i32) {
     let mut p = POINT::default();
     if unsafe { GetPhysicalCursorPos(&mut p) }.is_ok() {
         return (p.x, p.y);
@@ -212,6 +256,12 @@ fn note_cursor_leak() {
 /// without any raw mouse input at all.
 const RAW_INPUT_GRACE_EVENTS: u32 = 32;
 
+/// The official behaviour (`true`) sends what the mouse itself reports. A Mac adds
+/// that to its pointer as it is, whatever pointer speed is set there, which makes the
+/// pointer hard to control. So everything is taken from the hook instead, where the
+/// movement is what Windows makes of it for the pointer of this computer.
+const USE_RAW_INPUT: bool = false;
+
 fn get_msg() -> Option<MSG> {
     unsafe {
         let mut msg = std::mem::zeroed();
@@ -265,6 +315,10 @@ fn start_routine(
         cnd.notify_one();
     }
 
+    /* use physical pixels everywhere: on a scaled display, Windows converts the
+     * cursor position for threads that are not DPI aware */
+    unsafe { SetThreadDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2) };
+
     let mouse_proc: HOOKPROC = Some(mouse_proc);
     let kybrd_proc: HOOKPROC = Some(kybrd_proc);
     let window_proc: WNDPROC = Some(window_proc);
@@ -317,7 +371,12 @@ fn start_routine(
         .expect("CreateWindowExW")
     };
 
-    register_raw_mouse_input(window);
+    if USE_RAW_INPUT {
+        register_raw_mouse_input(window);
+    } else {
+        HOOK_MOVES_WITHOUT_RAW.set(u32::MAX);
+        HOOK_EVENTS_WITHOUT_RAW.set(u32::MAX);
+    }
 
     /* run message loop */
     while let Some(msg) = get_msg() {
@@ -326,9 +385,8 @@ fn start_routine(
             /* messages sent via PostThreadMessage */
             match msg.wParam.0 {
                 x if x == RequestType::Exit as usize => break,
-                x if x == RequestType::Release as usize => {
-                    ACTIVE_CLIENT.take();
-                }
+                x if x == RequestType::Release as usize => leave(),
+                x if x == RequestType::MoveCursorAgain as usize => move_cursor_again(),
                 x if x == RequestType::ClientUpdate as usize => {
                     let requests = {
                         let mut res = vec![];
@@ -355,6 +413,132 @@ fn start_routine(
     }
 }
 
+/// Clients are entered on request only, see [`enter`]. The official behaviour
+/// (`true`) enters them when the cursor touches a screen edge.
+const ENTER_AT_SCREEN_EDGE: bool = false;
+
+/// Hand mouse and keyboard to the client at `pos`. Until [`leave`] the cursor of
+/// this computer waits at the very right, where only a pixel of it can be seen.
+fn enter(pos: Position) {
+    if ACTIVE_CLIENT.get().is_some() || !CLIENTS.with_borrow(|c| c.contains(&pos)) {
+        return;
+    }
+    let home = live_cursor_pos();
+    HOME.set(Some(home));
+    DISPLAY_SCALE.set(display_scale(home));
+    REST.set((0.0, 0.0));
+    let waiting = DISPLAYS.with_borrow_mut(|(displays, generation)| {
+        update_display_regions(displays, generation);
+        let display = displays.iter().max_by_key(|d| d.right)?;
+        Some((display.right - 1, (display.top + display.bottom) / 2))
+    });
+    if let Some(waiting) = waiting {
+        move_cursor(waiting);
+    }
+    ENTRY_POINT.set(live_cursor_pos());
+    /* input that is older than this request still belongs to this computer */
+    ENTRY_TIME.set(unsafe { GetMessageTime() } as u32);
+    PARKED_AT.set(None);
+    ACTIVE_CLIENT.set(Some(pos));
+    blocking_send_event(pos, CaptureEvent::Begin);
+}
+
+/// Scale of the display at this position, 1.5 stands for 150 %.
+fn display_scale((x, y): (i32, i32)) -> f64 {
+    let (mut dpi, mut dpi_y) = (0, 0);
+    let display = unsafe { MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST) };
+    match unsafe { GetDpiForMonitor(display, MDT_EFFECTIVE_DPI, &mut dpi, &mut dpi_y) } {
+        Ok(()) if dpi > 0 => f64::from(dpi) / 96.0,
+        _ => 1.0,
+    }
+}
+
+/// Convert a movement of the cursor of this computer to one of the client's pointer.
+/// Windows counts in pixels and moves the cursor further on a scaled display, a Mac
+/// counts in points. It gets whole points only, the rest is added to the next
+/// movement. Without that, slow movements would get lost.
+fn at_client_speed(event: PointerEvent) -> Option<PointerEvent> {
+    let PointerEvent::Motion { time, dx, dy } = event else {
+        return Some(event);
+    };
+    let speed = f64::from(POINTER_SPEED.get()) / 100.0 / DISPLAY_SCALE.get();
+    let rest = REST.get();
+    let (x, y) = (dx * speed + rest.0, dy * speed + rest.1);
+    let (dx, dy) = (x.trunc(), y.trunc());
+    REST.set((x - dx, y - dy));
+    (dx != 0.0 || dy != 0.0).then_some(PointerEvent::Motion { time, dx, dy })
+}
+
+/// Take mouse and keyboard back and put the cursor where it was.
+fn leave() {
+    if ACTIVE_CLIENT.take().is_none() {
+        return;
+    }
+    if let Some(home) = HOME.take() {
+        move_cursor(home);
+    }
+}
+
+fn distance(a: (i32, i32), b: (i32, i32)) -> i32 {
+    (a.0 - b.0).abs().max((a.1 - b.1).abs())
+}
+
+fn move_cursor(to: (i32, i32)) {
+    let (from, time) = (live_cursor_pos(), Instant::now());
+    CURSOR_MOVE.set(Some(CursorMove { from, to, time }));
+    let _ = unsafe { SetPhysicalCursorPos(to.0, to.1) };
+}
+
+/// Windows works out a movement before it calls the hook. One that was on its way during
+/// [`move_cursor`] still starts from the old position. Taken for a normal one it would
+/// throw the pointer across the screen: the client's after [`enter`], the one here after
+/// [`leave`]. It is swallowed instead. Windows then puts the cursor back to the old
+/// position, so [`move_cursor_again`] has to follow.
+fn starts_from_old_position(wparam: WPARAM, lparam: LPARAM) -> bool {
+    let Some(CursorMove { from, to, .. }) = recent_cursor_move() else {
+        return false;
+    };
+    if wparam.0 != WM_MOUSEMOVE as usize {
+        return false;
+    }
+    let pt = unsafe { (*(lparam.0 as *const MSLLHOOKSTRUCT)).pt };
+    /* the cursor is not supposed to leave its new position while a client is active */
+    let active = ACTIVE_CLIENT.get().is_some();
+    let cursor = if active { to } else { live_cursor_pos() };
+    if distance((pt.x, pt.y), from) >= distance((pt.x, pt.y), cursor) {
+        return false;
+    }
+    let again = WPARAM(RequestType::MoveCursorAgain as usize);
+    let _ = unsafe { PostThreadMessageW(GetCurrentThreadId(), WM_USER, again, LPARAM(0)) };
+    true
+}
+
+/// The last [`move_cursor`], as long as movements from before it can still arrive.
+fn recent_cursor_move() -> Option<CursorMove> {
+    CURSOR_MOVE.get().filter(|m| {
+        m.time.elapsed() < Duration::from_millis(250) && distance(m.from, m.to) >= 100
+    })
+}
+
+/// Where the movement of an active client starts: at the cursor, except for the moment in
+/// which Windows has put it back and [`move_cursor_again`] is still to come.
+fn movement_origin() -> (i32, i32) {
+    let cursor = live_cursor_pos();
+    match recent_cursor_move() {
+        Some(CursorMove { from, to, .. }) if distance(cursor, from) < distance(cursor, to) => to,
+        _ => cursor,
+    }
+}
+
+fn move_cursor_again() {
+    if let Some(CursorMove { from, to, .. }) = CURSOR_MOVE.get() {
+        let cursor = live_cursor_pos();
+        if distance(cursor, from) < distance(cursor, to) {
+            let _ = unsafe { SetPhysicalCursorPos(to.0, to.1) };
+        }
+    }
+}
+
 fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     if wparam.0 != WM_MOUSEMOVE as usize {
         return ACTIVE_CLIENT.get().is_some();
@@ -368,7 +552,7 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
     let ret = ACTIVE_CLIENT.get().is_some();
 
     /* client already active, no need to check */
-    if ACTIVE_CLIENT.get().is_some() {
+    if ACTIVE_CLIENT.get().is_some() || !ENTER_AT_SCREEN_EDGE {
         return ret;
     }
 
@@ -405,6 +589,10 @@ fn check_client_activation(wparam: WPARAM, lparam: LPARAM) -> bool {
 }
 
 unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if starts_from_old_position(wparam, lparam) {
+        return LRESULT(1);
+    }
+
     let active = check_client_activation(wparam, lparam);
 
     /* no client was active */
@@ -427,7 +615,7 @@ unsafe extern "system" fn mouse_proc(ncode: i32, wparam: WPARAM, lparam: LPARAM)
     }
 
     /* convert to lan-mouse event */
-    let Some(pointer_event) = to_mouse_event(wparam, lparam) else {
+    let Some(pointer_event) = to_mouse_event(wparam, lparam).and_then(at_client_speed) else {
         return LRESULT(1);
     };
 
@@ -669,11 +857,11 @@ fn update_clients(request: ClientUpdate) {
         ClientUpdate::Create(pos) => {
             CLIENTS.with_borrow_mut(|clients| clients.insert(pos));
         }
+        ClientUpdate::Enter(pos) => enter(pos),
+        ClientUpdate::PointerSpeed(percent) => POINTER_SPEED.set(percent),
         ClientUpdate::Destroy(pos) => {
-            if let Some(active_pos) = ACTIVE_CLIENT.get() {
-                if pos == active_pos {
-                    let _ = ACTIVE_CLIENT.take();
-                }
+            if ACTIVE_CLIENT.get() == Some(pos) {
+                leave();
             }
             CLIENTS.with_borrow_mut(|clients| clients.remove(&pos));
         }
@@ -777,7 +965,7 @@ fn to_mouse_event(wparam: WPARAM, lparam: LPARAM) -> Option<PointerEvent> {
              * offset (cursor - entry) as a phantom delta, a bias that only went
              * away on the next crossing (new ENTRY_POINT). */
             let (x, y) = (mouse_low_level.pt.x, mouse_low_level.pt.y);
-            let (cx, cy) = live_cursor_pos();
+            let (cx, cy) = movement_origin();
             let (dx, dy) = ((x - cx) as f64, (y - cy) as f64);
             Some(PointerEvent::Motion {
                 time: mouse_low_level.time,
@@ -826,6 +1014,50 @@ mod tests {
             button,
             state,
         }
+    }
+
+    /// how far a client's pointer gets when the cursor here would do these steps
+    fn travelled(percent: u32, scale: f64, steps: &[(i32, i32)]) -> (f64, f64) {
+        POINTER_SPEED.set(percent);
+        DISPLAY_SCALE.set(scale);
+        REST.set((0.0, 0.0));
+        let mut sum = (0.0, 0.0);
+        for &(dx, dy) in steps {
+            let (dx, dy) = (f64::from(dx), f64::from(dy));
+            match at_client_speed(PointerEvent::Motion { time: 0, dx, dy }) {
+                Some(PointerEvent::Motion { dx, dy, .. }) => {
+                    assert_eq!((dx, dy), (dx.trunc(), dy.trunc()), "whole points only");
+                    assert!(dx != 0.0 || dy != 0.0, "nothing to send");
+                    sum = (sum.0 + dx, sum.1 + dy);
+                }
+                None => {}
+                Some(event) => panic!("{event:?}"),
+            }
+        }
+        sum
+    }
+
+    #[test]
+    fn client_speed() {
+        let steps = [(1, 0), (-5, 7), (300, -20)];
+        assert_eq!(travelled(100, 1.0, &steps), (296.0, -13.0));
+        /* slow movements add up, in every direction */
+        assert_eq!(travelled(25, 1.0, &[(1, -1); 400]), (100.0, -100.0));
+        assert_eq!(travelled(75, 1.0, &[(1, -1); 400]), (300.0, -300.0));
+        assert_eq!(travelled(150, 1.0, &[(-1, 3); 400]), (-600.0, 1800.0));
+        /* a scaled display counts, too */
+        assert_eq!(travelled(100, 2.0, &[(1, -3); 400]), (200.0, -600.0));
+        assert_eq!(travelled(50, 2.5, &[(1, -3); 400]), (80.0, -240.0));
+        let (x, y) = travelled(100, 1.5, &[(1, -3); 900]);
+        assert!((x - 600.0).abs() <= 1.0 && (y + 1800.0).abs() <= 1.0, "{x},{y}");
+        /* there and back ends where it began */
+        let mut steps = vec![(1, 2); 333];
+        steps.extend([(-1, -2); 333]);
+        assert_eq!(travelled(50, 1.0, &steps), (0.0, 0.0));
+        /* anything else is left alone */
+        assert_eq!(at_client_speed(button(BTN_LEFT, 1)), Some(button(BTN_LEFT, 1)));
+        let wheel = PointerEvent::AxisDiscrete120 { axis: 0, value: -120 };
+        assert_eq!(at_client_speed(wheel), Some(wheel));
     }
 
     #[test]

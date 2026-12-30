@@ -12,6 +12,7 @@ use std::{
     sync::Arc,
     time::Duration,
 };
+use socket2::{Domain, Socket, Type};
 use thiserror::Error;
 use tokio::{
     net::UdpSocket,
@@ -43,17 +44,21 @@ pub(crate) enum LanMouseConnectionError {
 
 const DEFAULT_CONNECTION_TIMEOUT: Duration = Duration::from_secs(5);
 
+/// A socket that was never bound explicitly. The Windows firewall takes programs
+/// that bind one for servers and asks the user about them.
+fn outgoing_socket(addr: SocketAddr) -> io::Result<UdpSocket> {
+    let socket = Socket::new(Domain::for_address(addr), Type::DGRAM, None)?;
+    socket.connect(&addr.into())?;
+    socket.set_nonblocking(true)?;
+    UdpSocket::from_std(socket.into())
+}
+
 async fn connect(
     addr: SocketAddr,
     cert: Certificate,
 ) -> Result<(Arc<dyn Conn + Sync + Send>, SocketAddr), (SocketAddr, LanMouseConnectionError)> {
     log::info!("connecting to {addr} ...");
-    let conn = Arc::new(
-        UdpSocket::bind("0.0.0.0:0")
-            .await
-            .map_err(|e| (addr, e.into()))?,
-    );
-    conn.connect(addr).await.map_err(|e| (addr, e.into()))?;
+    let conn = Arc::new(outgoing_socket(addr).map_err(|e| (addr, e.into()))?);
     let config = Config {
         certificates: vec![cert],
         server_name: "ignored".to_owned(),
